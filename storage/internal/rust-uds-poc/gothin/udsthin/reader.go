@@ -18,6 +18,8 @@ import (
 type Reader struct {
 	Attrs  storage.ReaderObjectAttrs
 	stream grpc.ClientStream
+	raw    *rawDataStream
+	shm    *shmPoolStream
 	cancel context.CancelFunc
 	zc     bool
 	cur    *rawChunk
@@ -41,6 +43,12 @@ func (o *ObjectHandle) NewReader(ctx context.Context, opts ...storage.ReaderOpti
 func (o *ObjectHandle) NewRangeReader(ctx context.Context, offset, length int64, _ ...storage.ReaderOption) (*Reader, error) {
 	if offset < 0 && length >= 0 {
 		return nil, fmt.Errorf("storage: invalid offset %d < 0 requires negative length", offset)
+	}
+	if o.b.c.shmPool != nil {
+		return o.openReadObjectShm(ctx, offset, length)
+	}
+	if o.b.c.dp != nil {
+		return o.openReadObjectRaw(ctx, offset, length)
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	stream, err := o.b.c.conn().NewStream(cctx, readObjectDesc, "/gcscore.v1.GcsCore/ReadObject")
@@ -119,6 +127,16 @@ func (r *Reader) recv() (*pb.ObjectMeta, error) {
 
 // Read copies the next bytes from the stream into p.
 func (r *Reader) Read(p []byte) (int, error) {
+	if r.shm != nil {
+		n, err := r.shm.Read(p)
+		r.remain -= int64(n)
+		return n, err
+	}
+	if r.raw != nil {
+		n, err := r.raw.Read(p)
+		r.remain -= int64(n)
+		return n, err
+	}
 	n := 0
 	for n < len(p) {
 		if len(r.parts) == 0 {
@@ -153,7 +171,15 @@ func (r *Reader) Remain() int64 { return r.remain }
 
 // Close cancels the underlying stream and releases any pinned receive buffer.
 func (r *Reader) Close() error {
-	r.cancel()
+	if r.shm != nil {
+		return r.shm.Close()
+	}
+	if r.raw != nil {
+		return r.raw.Close()
+	}
+	if r.cancel != nil {
+		r.cancel()
+	}
 	if r.cur != nil && r.cur.release != nil {
 		r.cur.release()
 		r.cur = nil
@@ -194,6 +220,12 @@ func (o *ObjectHandle) Open(ctx context.Context) (*Opened, error) {
 
 // ReadAt reads [off, off+len(p)) from the open descriptor into p.
 func (op *Opened) ReadAt(ctx context.Context, p []byte, off int64) (int, error) {
+	if op.c.shmPool != nil {
+		return op.readRangeShm(ctx, p, off)
+	}
+	if op.c.dp != nil {
+		return op.readRangeRaw(ctx, p, off)
+	}
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := op.c.conn().NewStream(cctx, readRangeDesc, "/gcscore.v1.GcsCore/ReadRange")

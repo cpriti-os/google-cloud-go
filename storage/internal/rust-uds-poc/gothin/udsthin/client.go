@@ -75,16 +75,38 @@ type Options struct {
 	UseEmbedded bool
 	// Decode read chunks without copying (custom codec aliasing receive buffers).
 	ZeroCopyDecode bool
+	// DataPlane selects the bulk read IPC transport:
+	//   "" or "auto": pre-mapped SHM pool on Linux, raw binary UDS on other Unix, gRPC fallback
+	//   "shm":        pre-mapped memfd lane pool over <socket>.data (Linux; falls back to "uds")
+	//   "uds":        raw binary writev streaming over pooled <socket>.data sockets
+	//   "grpc":       gRPC-over-UDS ReadObject/ReadRange streams
+	DataPlane string
+	// UDSWriteBuf configures the sidecar's per-connection gRPC UDS write coalescing buffer in bytes.
+	// 0 uses the sidecar default (512 KiB); < 0 disables write buffering (--uds-write-buf=0).
+	UDSWriteBuf int
+	// StaticFlowControl disables dynamic HTTP/2 BDP estimation on gRPC-over-UDS connections.
+	StaticFlowControl bool
+	// ShmLanes is the number of concurrent lanes in the pre-mapped SHM pool (default 256).
+	ShmLanes int
+	// ShmSlotsPerLane is the number of pipelined slots per SHM lane (default 2).
+	ShmSlotsPerLane int
+	// ShmSlotSize is the byte capacity of each SHM slot (default 4 MiB).
+	ShmSlotSize int
+	// TokioWorkers overrides the sidecar's Tokio worker thread count (0 = default).
+	TokioWorkers int
 }
 
 // Client is a thin GCS client backed by a local Rust gRPC-over-UDS sidecar.
 type Client struct {
-	side    *Sidecar
-	conns   []*grpc.ClientConn
-	next    atomic.Uint32
-	opts    Options
-	session string
-	stopRef chan struct{}
+	side      *Sidecar
+	conns     []*grpc.ClientConn
+	dp        *dataConnPool
+	shmPool   *shmPool
+	dataPlane string
+	next      atomic.Uint32
+	opts      Options
+	session   string
+	stopRef   chan struct{}
 }
 
 func dialUDS(sock string) func(context.Context, string) (net.Conn, error) {
@@ -116,22 +138,40 @@ func NewClient(ctx context.Context, opts Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{side: side, opts: opts, stopRef: make(chan struct{})}
+	dpMode := strings.ToLower(strings.TrimSpace(opts.DataPlane))
+	if dpMode == "" {
+		dpMode = "auto"
+	}
+	readBuf := 4 << 20
+	if dpMode != "grpc" {
+		readBuf = 256 << 10
+	}
+	c := &Client{side: side, opts: opts, dataPlane: dpMode, stopRef: make(chan struct{})}
 	for i := 0; i < opts.Conns; i++ {
-		cc, err := grpc.NewClient("passthrough:///unix",
+		dialOpts := []grpc.DialOption{
 			grpc.WithContextDialer(dialUDS(side.Socket)),
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 			grpc.WithDefaultCallOptions(
 				grpc.MaxCallRecvMsgSize(64<<20),
 				grpc.MaxCallSendMsgSize(64<<20),
 			),
-			grpc.WithInitialWindowSize(64<<20),
-			grpc.WithInitialConnWindowSize(256<<20),
-			grpc.WithReadBufferSize(4<<20),
-			grpc.WithWriteBufferSize(4<<20),
+			grpc.WithReadBufferSize(readBuf),
+			grpc.WithWriteBufferSize(4 << 20),
 			grpc.WithChainUnaryInterceptor(c.unarySession, countUnary),
 			grpc.WithChainStreamInterceptor(c.streamSession, countStream),
-		)
+		}
+		if opts.StaticFlowControl {
+			dialOpts = append(dialOpts,
+				grpc.WithStaticStreamWindowSize(64<<20),
+				grpc.WithStaticConnWindowSize(256<<20),
+			)
+		} else {
+			dialOpts = append(dialOpts,
+				grpc.WithInitialWindowSize(64<<20),
+				grpc.WithInitialConnWindowSize(256<<20),
+			)
+		}
+		cc, err := grpc.NewClient("passthrough:///unix", dialOpts...)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +189,40 @@ func NewClient(ctx context.Context, opts Options) (*Client, error) {
 			return nil, err
 		}
 	}
+	if dpMode != "grpc" {
+		dp := newDataConnPool(side.Socket, max(defaultDataPoolCap, opts.ShmLanes))
+		// Probe <socket>.data once; fall back cleanly to gRPC if an older sidecar doesn't serve it.
+		if probeConn, err := dp.get(rctx); err == nil {
+			dp.put(probeConn)
+			c.dp = dp
+			if dpMode == "shm" || dpMode == "auto" {
+				if sp, serr := openShmPool(rctx, dp.addr, opts.ShmLanes, opts.ShmSlotsPerLane, opts.ShmSlotSize); serr == nil {
+					c.shmPool = sp
+				} else if dpMode == "shm" {
+					// Explicit "shm" on non-Linux or unsupported server falls back to raw UDS if ErrShmUnsupported.
+					if !strings.Contains(serr.Error(), "Linux-only") {
+						c.Close()
+						return nil, serr
+					}
+				}
+			}
+		} else if dpMode == "uds" || dpMode == "shm" {
+			c.Close()
+			return nil, fmt.Errorf("data plane %q requested but %s unavailable: %w", dpMode, dp.addr, err)
+		}
+	}
 	return c, nil
+}
+
+// ActiveDataPlane reports the active bulk-read data plane ("shm", "uds", or "grpc").
+func (c *Client) ActiveDataPlane() string {
+	if c.shmPool != nil {
+		return "shm"
+	}
+	if c.dp != nil {
+		return "uds"
+	}
+	return "grpc"
 }
 
 // Close closes the client's UDS connections and tears down its credential
@@ -157,6 +230,12 @@ func NewClient(ctx context.Context, opts Options) (*Client, error) {
 // processes on the machine can reuse it.
 func (c *Client) Close() error {
 	close(c.stopRef)
+	if c.shmPool != nil {
+		c.shmPool.close()
+	}
+	if c.dp != nil {
+		c.dp.close()
+	}
 	if c.session != "" {
 		_, _ = c.stub().CloseSession(context.Background(), &pb.SessionRef{SessionId: c.session})
 	}

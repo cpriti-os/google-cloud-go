@@ -127,6 +127,14 @@ func Start(ctx context.Context, opts Options) (*Sidecar, error) {
 	if opts.TCP != "" {
 		args = append(args, "--tcp", opts.TCP)
 	}
+	if opts.UDSWriteBuf < 0 {
+		args = append(args, "--uds-write-buf", "0")
+	} else if opts.UDSWriteBuf > 0 {
+		args = append(args, "--uds-write-buf", strconv.Itoa(opts.UDSWriteBuf))
+	}
+	if opts.TokioWorkers > 0 {
+		args = append(args, "--tokio-workers", strconv.Itoa(opts.TokioWorkers))
+	}
 	cmd := exec.Command(bin, args...)
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = sysProcAttr() // own process group: don't die with our terminal; PDEATHSIG handles parent exit

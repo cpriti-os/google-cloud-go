@@ -111,98 +111,104 @@ func (c rawCodec) Unmarshal(data mem.BufferSlice, v any) error {
 			return err
 		}
 	}
-	// Flatten view over the slice without copying.
-	type seg struct {
-		b []byte
-	}
-	segs := make([]seg, 0, len(data))
-	total := 0
-	for _, buf := range data {
-		b := buf.ReadOnlyData()
-		segs = append(segs, seg{b})
-		total += len(b)
-	}
-	// cursor over segments
+	// Zero-allocation cursor directly over mem.BufferSlice (avoids per-field slice & closure allocs).
 	si, so := 0, 0
-	readByte := func() (byte, bool) {
-		for si < len(segs) {
-			if so < len(segs[si].b) {
-				x := segs[si].b[so]
-				so++
-				return x, true
-			}
+	var cur []byte
+	if len(data) > 0 {
+		cur = data[0].ReadOnlyData()
+	}
+	advance := func() bool {
+		for so >= len(cur) {
 			si++
+			if si >= len(data) {
+				cur = nil
+				so = 0
+				return false
+			}
+			cur = data[si].ReadOnlyData()
 			so = 0
 		}
-		return 0, false
+		return true
 	}
-	readVarint := func() (uint64, error) {
-		var x uint64
-		var s uint
-		for i := 0; i < 10; i++ {
-			b, ok := readByte()
-			if !ok {
-				return 0, fmt.Errorf("rawcodec: truncated varint")
-			}
-			x |= uint64(b&0x7f) << s
-			if b < 0x80 {
-				return x, nil
-			}
-			s += 7
+	readVarint := func() (uint64, bool, error) {
+		if !advance() {
+			return 0, false, nil
 		}
-		return 0, fmt.Errorf("rawcodec: varint overflow")
+		// Fast path: varint contained in current segment.
+		if v, m := protowire.ConsumeVarint(cur[so:]); m > 0 {
+			so += m
+			return v, true, nil
+		}
+		var x uint64
+		var shift uint
+		for i := 0; i < 10; i++ {
+			if !advance() {
+				return 0, false, fmt.Errorf("rawcodec: truncated varint")
+			}
+			b := cur[so]
+			so++
+			x |= uint64(b&0x7f) << shift
+			if b < 0x80 {
+				return x, true, nil
+			}
+			shift += 7
+		}
+		return 0, false, fmt.Errorf("rawcodec: varint overflow")
 	}
-	// take n bytes as zero or more sub-slices of the underlying buffers
-	take := func(n int) ([][]byte, error) {
-		var out [][]byte
+	skipN := func(n int) error {
 		for n > 0 {
-			if si >= len(segs) {
-				return nil, fmt.Errorf("rawcodec: truncated bytes field")
+			if !advance() {
+				return fmt.Errorf("rawcodec: truncated field")
 			}
-			avail := len(segs[si].b) - so
-			if avail == 0 {
-				si++
-				so = 0
-				continue
-			}
-			k := min(avail, n)
-			out = append(out, segs[si].b[so:so+k])
+			k := min(len(cur)-so, n)
 			so += k
 			n -= k
 		}
-		return out, nil
+		return nil
 	}
-	rc.parts = rc.parts[:0]
+	if cap(rc.parts) < len(data) {
+		rc.parts = make([][]byte, 0, len(data))
+	} else {
+		rc.parts = rc.parts[:0]
+	}
 	rc.meta = nil
 	for {
-		tag, err := readVarint()
+		tag, ok, err := readVarint()
 		if err != nil {
-			if si >= len(segs) {
-				break // clean EOF
-			}
 			return err
 		}
-		if si >= len(segs) && so == 0 && tag == 0 {
+		if !ok {
 			break
 		}
 		num, typ := protowire.DecodeTag(tag)
 		switch typ {
 		case protowire.BytesType:
-			l, err := readVarint()
-			if err != nil {
-				return err
+			l, ok, err := readVarint()
+			if err != nil || !ok {
+				return fmt.Errorf("rawcodec: truncated bytes length")
 			}
-			parts, err := take(int(l))
-			if err != nil {
-				return err
-			}
+			rem := int(l)
 			switch num {
-			case 1: // data (repeated bytes) — alias, no copy
-				rc.parts = append(rc.parts, parts...)
+			case 1: // data (repeated bytes) — alias directly into rc.parts without intermediate slice alloc
+				for rem > 0 {
+					if !advance() {
+						return fmt.Errorf("rawcodec: truncated bytes field")
+					}
+					k := min(len(cur)-so, rem)
+					rc.parts = append(rc.parts, cur[so:so+k])
+					so += k
+					rem -= k
+				}
 			case 2, 3: // meta (ReadChunk uses 2, ShmChunk uses 3)
-				buf := make([]byte, 0, l)
-				for _, p := range parts {
-					buf = append(buf, p...)
+				buf := make([]byte, 0, rem)
+				for rem > 0 {
+					if !advance() {
+						return fmt.Errorf("rawcodec: truncated meta field")
+					}
+					k := min(len(cur)-so, rem)
+					buf = append(buf, cur[so:so+k]...)
+					so += k
+					rem -= k
 				}
 				m := &pb.ObjectMeta{}
 				if err := proto.Unmarshal(buf, m); err != nil {
@@ -210,21 +216,24 @@ func (c rawCodec) Unmarshal(data mem.BufferSlice, v any) error {
 				}
 				rc.meta = m
 			default:
-				// unknown bytes field: skipped
+				if err := skipN(rem); err != nil {
+					return err
+				}
 			}
 		case protowire.VarintType:
-			if _, err := readVarint(); err != nil {
-				return err
+			if _, ok, err := readVarint(); err != nil || !ok {
+				return fmt.Errorf("rawcodec: truncated varint value")
 			}
 		case protowire.Fixed32Type:
-			take(4)
+			if err := skipN(4); err != nil {
+				return err
+			}
 		case protowire.Fixed64Type:
-			take(8)
+			if err := skipN(8); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("rawcodec: unsupported wire type %d", typ)
-		}
-		if si >= len(segs) || (si == len(segs)-1 && so >= len(segs[si].b)) {
-			break
 		}
 	}
 	return nil
